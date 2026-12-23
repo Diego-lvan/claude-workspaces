@@ -45,7 +45,7 @@ func TestReplyWithBackgroundTasks(t *testing.T) {
 	p.want("avances intermedios", 1, "sigo con el paso dos")
 
 	// A new message is owed its own answer, also with the process still running.
-	if err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil { // what cw send does first
+	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil { // what cw send does first
 		t.Fatal(err)
 	}
 	p.hook(prompt)

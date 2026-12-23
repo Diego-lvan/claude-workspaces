@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -259,9 +260,10 @@ func cmdSend(args []string) error {
 	}
 	// The message goes as typed, with no header: who sent it lives on the target's pane.
 	body := msg
+	var undo func()
 	if reply {
 		// Armed before sending: a fast answer must not end its turn before the route exists.
-		if err := addReplyRoute(to, from); err != nil {
+		if undo, err = addReplyRoute(to, from); err != nil {
 			return err
 		}
 		// Delegating work makes the sender its coordinator, unless it already has one or the
@@ -273,7 +275,7 @@ func cmdSend(args []string) error {
 	}
 	if err := sendToSession(to, body); err != nil {
 		if reply {
-			_ = removeReplyRoute(to, from)
+			undo()
 		}
 		return err
 	}
@@ -321,27 +323,44 @@ func without(routes []string, skip ...string) []string {
 	return keep
 }
 
-func addReplyRoute(to, from *mcpSession) error {
+// addReplyRoute makes from wait for an answer of to. undo leaves the route as it was, for a message
+// that could not be sent: an earlier one may still be waiting for its answer.
+func addReplyRoute(to, from *mcpSession) (undo func(), err error) {
 	t := Tmux{WS: to.Workspace}
+	defer lockRoutes(t, to.pane)()
 	routes := replyRoutes(t, to.pane)
 	key := routeKey(from)
+	waiting := slices.Contains(routes, key)
+	answered := slices.Contains(paneRoutes(t, to.pane, replyPartialOption), key)
+	undo = func() {
+		defer lockRoutes(t, to.pane)()
+		if !waiting {
+			_ = setReplyRoutes(t, to.pane, without(replyRoutes(t, to.pane), key))
+		} else if answered {
+			_ = setPaneRoutes(t, to.pane, replyPartialOption, append(without(paneRoutes(t, to.pane, replyPartialOption), key), key))
+		}
+	}
 	// A new message is owed its own answer, even if the previous one got a partial one.
-	if partial := paneRoutes(t, to.pane, replyPartialOption); slices.Contains(partial, key) {
-		if err := setPaneRoutes(t, to.pane, replyPartialOption, without(partial, key)); err != nil {
-			return err
+	if answered {
+		if err := setPaneRoutes(t, to.pane, replyPartialOption, without(paneRoutes(t, to.pane, replyPartialOption), key)); err != nil {
+			return undo, err
 		}
 	}
-	for _, r := range routes {
-		if r == key {
-			return nil
-		}
+	if waiting {
+		return undo, nil
 	}
-	return setReplyRoutes(t, to.pane, append(routes, key))
+	return undo, setReplyRoutes(t, to.pane, append(routes, key))
 }
 
-func removeReplyRoute(to, from *mcpSession) error {
-	t := Tmux{WS: to.Workspace}
-	return setReplyRoutes(t, to.pane, without(replyRoutes(t, to.pane), routeKey(from)))
+// lockRoutes serializes the changes to a pane's routes: several senders and the delivery of an
+// answer may touch them at once. It returns the unlock.
+func lockRoutes(t Tmux, pane string) func() {
+	key := sha256.Sum256([]byte(t.WS + ":" + pane))
+	lock, err := usageLock(fmt.Sprintf("routes-%x.lock", key[:12]), false)
+	if err != nil {
+		return func() {}
+	}
+	return func() { lock.Close() }
 }
 
 // pendingReply is what the Stop hook hands to the delivery process.
@@ -500,6 +519,7 @@ func routeStop(file string, job stopJob) error {
 // With background work running the route stays, and only senders without a partial answer get one.
 // save stores the answer before the route goes; when it fails, the route stays.
 func takeReply(t Tmux, pane string, in hookInput, save func(*pendingReply) error) (*pendingReply, error) {
+	defer lockRoutes(t, pane)()
 	routes := replyRoutes(t, pane)
 	background := len(in.BackgroundTasks)
 	var partial []string

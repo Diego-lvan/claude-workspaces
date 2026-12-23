@@ -22,7 +22,7 @@ func replyFiles(t *testing.T) []string {
 func TestReplySurvivesKilledHook(t *testing.T) {
 	p := newReplyPair(t)
 	p.typed = 0
-	if err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
+	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
 		t.Fatal(err)
 	}
 	p.hook(`{"hook_event_name":"UserPromptSubmit","session_id":"id"}`)
@@ -41,7 +41,7 @@ func TestReplySurvivesKilledHook(t *testing.T) {
 // time, until it reaches the sender.
 func TestReplyKeptUntilTyped(t *testing.T) {
 	p := newReplyPair(t)
-	if err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
+	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
 		t.Fatal(err)
 	}
 	age := func(d time.Duration) {
@@ -125,4 +125,33 @@ func TestDeliverWaitsForMissingSession(t *testing.T) {
 	if left := deliverTo([]string{"apagado-" + shortID() + "/" + late.ID}, "luego", time.Second); len(left) != 1 {
 		t.Fatal("descartó la respuesta de un workspace apagado")
 	}
+}
+
+// TestFailedSendKeepsEarlierRoute: a message that cannot be sent does not cancel the answer that an
+// earlier one is waiting for, and leaves nothing behind when there was none.
+func TestFailedSendKeepsEarlierRoute(t *testing.T) {
+	p := newReplyPair(t)
+	p.typed = 0
+	pane := p.session(p.b).pane
+	const ask = `{"hook_event_name":"PermissionRequest","session_id":"id"}`
+	p.hook(ask) // it waits for the user: cw send fails
+	if err := p.send("beta"); err == nil {
+		t.Fatal("envió a una sesión que espera una respuesta")
+	}
+	if r := replyRoutes(p.mux, pane); len(r) != 0 {
+		t.Fatal("quedó la ruta de un mensaje no enviado", r)
+	}
+	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
+		t.Fatal(err)
+	}
+	p.stop("parcial", `{"type":"shell","status":"running"}`)
+	p.want("respuesta parcial", 1, "parcial")
+	p.hook(ask)
+	if err := p.send("beta"); err == nil {
+		t.Fatal("envió a una sesión que espera una respuesta")
+	}
+	p.stop("avance", `{"type":"shell","status":"running"}`)
+	p.want("el envío fallido no pide otra respuesta", 1, "parcial")
+	p.stop("final", "")
+	p.want("respuesta al primer mensaje", 2, "final")
 }
