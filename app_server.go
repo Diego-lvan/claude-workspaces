@@ -570,6 +570,7 @@ func (s *appServer) autosaveLoop() {
 		_ = updateNotificationIndicators()
 		quotaTick()
 		stopLegacySkynet()
+		retryReplies()
 		cfg, _ := loadConfig()
 		for _, ws := range runningWorkspaces() {
 			t := Tmux{WS: ws}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -167,6 +168,8 @@ func (w *mcpWorkspace) findTab(ref string) (*mcpTab, error) {
 	return nil, fmt.Errorf("no hay una pestaña %q en %s", ref, w.Name)
 }
 
+var errNoSession = errors.New("no encontré la sesión")
+
 // findSession resolves a session by id (or its first characters) or by name, optionally within
 // a workspace and a tab. An ambiguous name is an error that lists the candidates.
 func findSession(a map[string]any) (*mcpSession, error) {
@@ -205,7 +208,7 @@ func findSession(a map[string]any) (*mcpSession, error) {
 	}
 	switch len(found) {
 	case 0:
-		return nil, fmt.Errorf("no encontré la sesión %q", ref)
+		return nil, fmt.Errorf("%w %q", errNoSession, ref)
 	case 1:
 		if found[0].pane == "" {
 			return nil, fmt.Errorf("la sesión %q no tiene un panel abierto", ref)

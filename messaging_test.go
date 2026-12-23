@@ -95,10 +95,15 @@ func TestSendAndReply(t *testing.T) {
 		t.Fatal("ruta duplicada", r)
 	}
 	// An interrupted turn (nothing said) keeps the route.
-	if takeReply(mux, to.pane, hookInput{}) != nil || len(replyRoutes(mux, to.pane)) != 1 {
+	saved := func(*pendingReply) error { return nil }
+	if p, _ := takeReply(mux, to.pane, hookInput{}, saved); p != nil || len(replyRoutes(mux, to.pane)) != 1 {
 		t.Fatal("un turno sin respuesta no debe consumir la ruta")
 	}
-	p := takeReply(mux, to.pane, hookInput{LastAssistantMessage: "plan aprobado"})
+	// Neither does an answer that could not be saved.
+	if p, err := takeReply(mux, to.pane, hookInput{LastAssistantMessage: "plan aprobado"}, func(*pendingReply) error { return os.ErrPermission }); p != nil || err == nil || len(replyRoutes(mux, to.pane)) != 1 {
+		t.Fatal("se perdió la ruta sin guardar la respuesta")
+	}
+	p, _ := takeReply(mux, to.pane, hookInput{LastAssistantMessage: "plan aprobado"}, saved)
 	if p == nil || p.FromID != b.ID || p.FromName != "beta" || p.Text != "plan aprobado" {
 		t.Fatalf("%#v", p)
 	}

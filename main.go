@@ -450,6 +450,7 @@ func cmdAutosave(ws string) error {
 	stopLegacySkynet()
 	syncCoordinators(t)
 	settleWaiting(ws)
+	retryReplies()
 	cfg, _ := loadConfig()
 	if st, err := os.Stat(workspaceFile(ws)); err == nil &&
 		time.Since(st.ModTime()) < time.Duration(cfg.AutosaveSeconds)*time.Second {

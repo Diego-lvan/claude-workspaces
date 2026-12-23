@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Session-to-session tools, without MCP and without Claude's own messaging: every Claude session
@@ -26,8 +28,9 @@ import (
 //	                              its turn, its final answer is typed back into the sender
 //
 // The reply route lives on the target's pane (@cw_reply_to): one "workspace/slot" per sender.
-// The Stop hook of the target reads it, clears it and hands the answer to a detached delivery
-// process, because the hook has a 5-second budget and the sender may be busy or asking.
+// The Stop hook of the target only writes the turn down and starts a detached process, because the
+// hook has a 5-second budget and the sender may be busy or asking. That process saves the answer for
+// each sender, clears the route and types the answer; the answer is forgotten once it was typed.
 //
 // A turn that ends with background work still running answers each sender once per message, marked
 // as partial, and keeps the route: it may be asking for something, and that work may never end (a
@@ -352,24 +355,42 @@ type pendingReply struct {
 	Background int `json:"background,omitempty"`
 }
 
-// routeRepliesOnStop runs from the Stop hook of a session that ended its turn: when someone
-// waits for its answer, it clears the route and starts the delivery in the background.
-func routeRepliesOnStop(t Tmux, pane string, in hookInput) {
-	p := takeReply(t, pane, in)
-	if p == nil {
-		return
-	}
-	dir := filepath.Join(runDir(), "replies")
-	if os.MkdirAll(dir, 0o700) != nil {
-		return
-	}
-	f, err := os.CreateTemp(dir, "reply-*.json")
+// stopJob is a turn that ended, as its Stop hook saw it.
+type stopJob struct {
+	WS   string    `json:"ws"`
+	Slot string    `json:"slot"`
+	Pane string    `json:"pane"` // only for a session without a slot id
+	Hook hookInput `json:"hook"`
+}
+
+// A reply is on disk from the moment its turn ends until it was typed into whoever waits for it:
+// stop-*.json is a turn whose answer still has to be routed, reply-*.json an answer for one sender.
+// Each file has one cw _deliver, which locks it; retryReplies restarts the ones left without any.
+const (
+	stopFilePrefix  = "stop-"
+	replyFilePrefix = "reply-"
+	replyMaxAge     = 24 * time.Hour
+)
+
+func repliesDir() string { return filepath.Join(runDir(), "replies") }
+
+func writeReplyFile(prefix string, v any) (string, error) {
+	data, err := json.Marshal(v)
 	if err != nil {
-		return
+		return "", err
 	}
-	_ = json.NewEncoder(f).Encode(p)
-	f.Close()
-	startDelivery(f.Name())
+	if err := os.MkdirAll(repliesDir(), 0o700); err != nil {
+		return "", err
+	}
+	file := filepath.Join(repliesDir(), prefix+newUUID()+".json")
+	return file, writeFileAtomic(file, data)
+}
+
+// queueStop hands a turn that ended to a process of its own, which finds who waits for the answer.
+func queueStop(job stopJob) {
+	if file, err := writeReplyFile(stopFilePrefix, job); err == nil {
+		startDelivery(file)
+	}
 }
 
 // startDelivery runs cw _deliver on its own, outside the hook; tests replace it.
@@ -385,10 +406,100 @@ var startDelivery = func(file string) {
 	}
 }
 
+// lockReplyFile opens and locks a reply file; nil when another process has it or it is done.
+func lockReplyFile(file string) *os.File {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil
+	}
+	if unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) == nil {
+		if _, err := os.Stat(file); err == nil {
+			return f
+		}
+	}
+	f.Close()
+	return nil
+}
+
+// retryReplies runs from the periodic jobs: it restarts the deliveries whose process died, or gave
+// up after an hour, and forgets the ones that nobody could take in a day.
+func retryReplies() {
+	files, _ := filepath.Glob(filepath.Join(repliesDir(), "*.json"))
+	for _, file := range files {
+		st, err := os.Stat(file)
+		if err != nil || time.Since(st.ModTime()) < 10*time.Second {
+			continue // its own process is starting
+		}
+		f := lockReplyFile(file)
+		if f == nil {
+			continue
+		}
+		expired := time.Since(st.ModTime()) > replyMaxAge
+		if expired {
+			_ = os.Remove(file)
+		}
+		f.Close()
+		if !expired {
+			startDelivery(file)
+		}
+	}
+}
+
+// routeStop turns a finished turn into one reply file per waiting sender, and only then clears
+// the routes. An error leaves the file for retryReplies.
+func routeStop(file string, job stopJob) error {
+	t := Tmux{WS: job.WS}
+	pane := job.Pane
+	if job.Slot != "" {
+		rows, err := t.Lines("list-panes", "-a", "-F", "#{pane_id}"+sep+"#{@cw_slot}")
+		if err != nil {
+			return err
+		}
+		pane = ""
+		for _, r := range rows {
+			if len(r) == 2 && r[1] == job.Slot {
+				pane = r[0]
+			}
+		}
+	}
+	if pane != "" {
+		value, err := t.Run("display", "-p", "-t", pane, "#{@cw_transfer}")
+		if err != nil {
+			return err
+		}
+		if transfer := transferFromOption(value); transfer != nil && job.Hook.SessionID == transfer.SessionID {
+			pane = "" // the process that was replaced: whoever waits, waits for the new one
+		}
+	}
+	var replies []string
+	if pane != "" {
+		if _, err := takeReply(t, pane, job.Hook, func(p *pendingReply) error {
+			for _, r := range p.Routes {
+				one := *p
+				one.Routes = []string{r}
+				reply, err := writeReplyFile(replyFilePrefix, one)
+				if err != nil {
+					return err
+				}
+				replies = append(replies, reply)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	_ = os.Remove(file)
+	for _, r := range replies {
+		startDelivery(r)
+	}
+	return nil
+}
+
 // takeReply returns the answer to deliver and clears the pane's route, or nil when nobody waits
 // or the turn ended without saying anything (an interrupted turn keeps the route for the next).
 // With background work running the route stays, and only senders without a partial answer get one.
-func takeReply(t Tmux, pane string, in hookInput) *pendingReply {
+// save stores the answer before the route goes; when it fails, the route stays.
+func takeReply(t Tmux, pane string, in hookInput, save func(*pendingReply) error) (*pendingReply, error) {
 	routes := replyRoutes(t, pane)
 	background := len(in.BackgroundTasks)
 	var partial []string
@@ -397,20 +508,14 @@ func takeReply(t Tmux, pane string, in hookInput) *pendingReply {
 		routes = without(routes, partial...)
 	}
 	if len(routes) == 0 {
-		return nil
+		return nil, nil
 	}
 	text := strings.TrimSpace(in.LastAssistantMessage)
 	if text == "" {
 		text = lastAssistantText(in.TranscriptPath)
 	}
 	if text == "" {
-		return nil
-	}
-	if background > 0 {
-		_ = setPaneRoutes(t, pane, replyPartialOption, append(partial, routes...))
-	} else {
-		_ = setReplyRoutes(t, pane, nil)
-		_ = setPaneRoutes(t, pane, replyPartialOption, nil)
+		return nil, nil
 	}
 	p := &pendingReply{FromWS: t.WS, Routes: routes, Text: text, Background: background}
 	if rows, err := t.Lines("display", "-p", "-t", pane, "#{@cw_slot}"+sep+"#{@cw_alias}"); err == nil && len(rows) == 1 && len(rows[0]) == 2 {
@@ -419,7 +524,16 @@ func takeReply(t Tmux, pane string, in hookInput) *pendingReply {
 	if p.FromName == "" {
 		p.FromName = p.FromID
 	}
-	return p
+	if err := save(p); err != nil {
+		return nil, err
+	}
+	if background > 0 {
+		_ = setPaneRoutes(t, pane, replyPartialOption, append(partial, routes...))
+	} else {
+		_ = setReplyRoutes(t, pane, nil)
+		_ = setPaneRoutes(t, pane, replyPartialOption, nil)
+	}
+	return p, nil
 }
 
 // lastAssistantText reads the text of the last assistant message in a Claude transcript (JSONL).
@@ -472,17 +586,30 @@ func lastAssistantText(path string) string {
 
 const replyMaxBytes = 60 << 10
 
-// cmdDeliver types a reply into each waiting sender, retrying while a sender is asking the user
-// something or is suspended, for up to an hour.
+// cmdDeliver does the job of one reply file: it routes a turn that ended, or types a reply into its
+// sender, retrying while it is asking the user something or is suspended, for up to an hour. The
+// file goes away only when nobody is left to answer.
 func cmdDeliver(args []string) error {
 	if len(args) != 1 {
 		return errors.New("uso: cw _deliver <archivo>")
 	}
-	data, err := os.ReadFile(args[0])
+	file := args[0]
+	lock := lockReplyFile(file)
+	if lock == nil {
+		return nil
+	}
+	defer lock.Close()
+	data, err := os.ReadFile(file)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(args[0])
+	if strings.HasPrefix(filepath.Base(file), stopFilePrefix) {
+		var job stopJob
+		if err := json.Unmarshal(data, &job); err != nil {
+			return err
+		}
+		return routeStop(file, job)
+	}
 	var p pendingReply
 	if err := json.Unmarshal(data, &p); err != nil {
 		return err
@@ -492,8 +619,10 @@ func cmdDeliver(args []string) error {
 		text = text[:replyMaxBytes] + "\n[…respuesta recortada; usa cw tool leer_sesion para ver el resto]"
 	}
 	body := fmt.Sprintf("[Respuesta de la sesión «%s» (id %s) a tu mensaje enviado con cw send.%s]\n\n%s", p.FromName, p.FromID, partialNote(p.Background), text)
-	deliverTo(p.Routes, body, time.Hour)
-	return nil
+	if left := deliverTo(p.Routes, body, time.Hour); len(left) > 0 {
+		return fmt.Errorf("sin entregar a %s", strings.Join(left, ", "))
+	}
+	return os.Remove(file)
 }
 
 // partialNote tells the sender that more may come, and that a request in the answer is waiting now.
@@ -508,10 +637,14 @@ func partialNote(background int) string {
 	return " Terminó su turno con " + tasks + " en segundo plano: si te pide algo, está esperando; si no, es un avance y su respuesta final llegará cuando no quede ninguno."
 }
 
+var deliveryRetry = 5 * time.Second
+
 // deliverTo types body into each session of routes ("workspace/slot"), retrying while one is
-// asking the user something or is suspended, until the deadline. A closed session is skipped.
-func deliverTo(routes []string, body string, within time.Duration) {
+// asking the user something or is suspended, until the deadline. A closed session is skipped, once
+// it is missing several times in a row. It returns the sessions that did not get it.
+func deliverTo(routes []string, body string, within time.Duration) []string {
 	pending := routes
+	missing := map[string]int{}
 	deadline := time.Now().Add(within)
 	for len(pending) > 0 && time.Now().Before(deadline) {
 		var retry []string
@@ -522,12 +655,15 @@ func deliverTo(routes []string, body string, within time.Duration) {
 			}
 			s, err := findSession(map[string]any{"sesion": id, "workspace": ws})
 			if err != nil {
-				if (Tmux{WS: ws}).Running() {
-					continue // the session was closed: nobody to tell
+				if errors.Is(err, errNoSession) {
+					if missing[r]++; missing[r] >= 6 {
+						continue // the session was closed: nobody to tell
+					}
 				}
-				retry = append(retry, r) // its workspace is restarting
+				retry = append(retry, r) // its workspace is restarting, or tmux did not answer
 				continue
 			}
+			missing[r] = 0
 			if s.Status == "pregunta" || s.Status == "suspendida" {
 				retry = append(retry, r)
 				continue
@@ -538,9 +674,10 @@ func deliverTo(routes []string, body string, within time.Duration) {
 		}
 		pending = retry
 		if len(pending) > 0 {
-			time.Sleep(5 * time.Second)
+			time.Sleep(deliveryRetry)
 		}
 	}
+	return pending
 }
 
 func agentInstructions(bin string) string {
