@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,8 +28,16 @@ import (
 // The reply route lives on the target's pane (@cw_reply_to): one "workspace/slot" per sender.
 // The Stop hook of the target reads it, clears it and hands the answer to a detached delivery
 // process, because the hook has a 5-second budget and the sender may be busy or asking.
+//
+// A turn that ends with background work still running answers each sender once per message, marked
+// as partial, and keeps the route: it may be asking for something, and that work may never end (a
+// dev server). The turns that follow only report progress, so they wait for the one that ends with
+// nothing running. @cw_reply_partial holds the senders that already got their partial answer.
 
-const replyRouteOption = "@cw_reply_to"
+const (
+	replyRouteOption   = "@cw_reply_to"
+	replyPartialOption = "@cw_reply_partial"
+)
 
 // callerWorkspace fills the workspace from the calling session when it runs inside cw.
 func callerWorkspace(a map[string]any) {
@@ -275,8 +284,10 @@ func cmdSend(args []string) error {
 
 func routeKey(s *mcpSession) string { return s.Workspace + "/" + s.ID }
 
-func replyRoutes(t Tmux, pane string) []string {
-	v, err := t.Run("display", "-p", "-t", pane, "#{"+replyRouteOption+"}")
+func replyRoutes(t Tmux, pane string) []string { return paneRoutes(t, pane, replyRouteOption) }
+
+func paneRoutes(t Tmux, pane, option string) []string {
+	v, err := t.Run("display", "-p", "-t", pane, "#{"+option+"}")
 	if err != nil {
 		return nil
 	}
@@ -284,18 +295,39 @@ func replyRoutes(t Tmux, pane string) []string {
 }
 
 func setReplyRoutes(t Tmux, pane string, routes []string) error {
+	return setPaneRoutes(t, pane, replyRouteOption, routes)
+}
+
+func setPaneRoutes(t Tmux, pane, option string, routes []string) error {
 	if len(routes) == 0 {
-		_, err := t.Run("set", "-p", "-u", "-t", pane, replyRouteOption)
+		_, err := t.Run("set", "-p", "-u", "-t", pane, option)
 		return err
 	}
-	_, err := t.Run("set", "-p", "-t", pane, replyRouteOption, strings.Join(routes, " "))
+	_, err := t.Run("set", "-p", "-t", pane, option, strings.Join(routes, " "))
 	return err
+}
+
+// without returns the routes that are not in skip.
+func without(routes []string, skip ...string) []string {
+	var keep []string
+	for _, r := range routes {
+		if !slices.Contains(skip, r) {
+			keep = append(keep, r)
+		}
+	}
+	return keep
 }
 
 func addReplyRoute(to, from *mcpSession) error {
 	t := Tmux{WS: to.Workspace}
 	routes := replyRoutes(t, to.pane)
 	key := routeKey(from)
+	// A new message is owed its own answer, even if the previous one got a partial one.
+	if partial := paneRoutes(t, to.pane, replyPartialOption); slices.Contains(partial, key) {
+		if err := setPaneRoutes(t, to.pane, replyPartialOption, without(partial, key)); err != nil {
+			return err
+		}
+	}
 	for _, r := range routes {
 		if r == key {
 			return nil
@@ -306,13 +338,7 @@ func addReplyRoute(to, from *mcpSession) error {
 
 func removeReplyRoute(to, from *mcpSession) error {
 	t := Tmux{WS: to.Workspace}
-	var keep []string
-	for _, r := range replyRoutes(t, to.pane) {
-		if r != routeKey(from) {
-			keep = append(keep, r)
-		}
-	}
-	return setReplyRoutes(t, to.pane, keep)
+	return setReplyRoutes(t, to.pane, without(replyRoutes(t, to.pane), routeKey(from)))
 }
 
 // pendingReply is what the Stop hook hands to the delivery process.
@@ -322,6 +348,8 @@ type pendingReply struct {
 	FromName string   `json:"from_name"`
 	Routes   []string `json:"routes"` // workspace/slot of each sender
 	Text     string   `json:"text"`
+	// Background is how many background tasks the turn left running: the answer is partial.
+	Background int `json:"background,omitempty"`
 }
 
 // routeRepliesOnStop runs from the Stop hook of a session that ended its turn: when someone
@@ -341,11 +369,16 @@ func routeRepliesOnStop(t Tmux, pane string, in hookInput) {
 	}
 	_ = json.NewEncoder(f).Encode(p)
 	f.Close()
+	startDelivery(f.Name())
+}
+
+// startDelivery runs cw _deliver on its own, outside the hook; tests replace it.
+var startDelivery = func(file string) {
 	bin, err := os.Executable()
 	if err != nil {
 		return
 	}
-	cmd := exec.Command(bin, "_deliver", f.Name())
+	cmd := exec.Command(bin, "_deliver", file)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if cmd.Start() == nil {
 		_ = cmd.Process.Release()
@@ -354,8 +387,15 @@ func routeRepliesOnStop(t Tmux, pane string, in hookInput) {
 
 // takeReply returns the answer to deliver and clears the pane's route, or nil when nobody waits
 // or the turn ended without saying anything (an interrupted turn keeps the route for the next).
+// With background work running the route stays, and only senders without a partial answer get one.
 func takeReply(t Tmux, pane string, in hookInput) *pendingReply {
 	routes := replyRoutes(t, pane)
+	background := len(in.BackgroundTasks)
+	var partial []string
+	if background > 0 {
+		partial = paneRoutes(t, pane, replyPartialOption)
+		routes = without(routes, partial...)
+	}
 	if len(routes) == 0 {
 		return nil
 	}
@@ -366,8 +406,13 @@ func takeReply(t Tmux, pane string, in hookInput) *pendingReply {
 	if text == "" {
 		return nil
 	}
-	_ = setReplyRoutes(t, pane, nil)
-	p := &pendingReply{FromWS: t.WS, Routes: routes, Text: text}
+	if background > 0 {
+		_ = setPaneRoutes(t, pane, replyPartialOption, append(partial, routes...))
+	} else {
+		_ = setReplyRoutes(t, pane, nil)
+		_ = setPaneRoutes(t, pane, replyPartialOption, nil)
+	}
+	p := &pendingReply{FromWS: t.WS, Routes: routes, Text: text, Background: background}
 	if rows, err := t.Lines("display", "-p", "-t", pane, "#{@cw_slot}"+sep+"#{@cw_alias}"); err == nil && len(rows) == 1 && len(rows[0]) == 2 {
 		p.FromID, p.FromName = rows[0][0], rows[0][1]
 	}
@@ -446,9 +491,21 @@ func cmdDeliver(args []string) error {
 	if len(text) > replyMaxBytes {
 		text = text[:replyMaxBytes] + "\n[…respuesta recortada; usa cw tool leer_sesion para ver el resto]"
 	}
-	body := fmt.Sprintf("[Respuesta de la sesión «%s» (id %s) a tu mensaje enviado con cw send.]\n\n%s", p.FromName, p.FromID, text)
+	body := fmt.Sprintf("[Respuesta de la sesión «%s» (id %s) a tu mensaje enviado con cw send.%s]\n\n%s", p.FromName, p.FromID, partialNote(p.Background), text)
 	deliverTo(p.Routes, body, time.Hour)
 	return nil
+}
+
+// partialNote tells the sender that more may come, and that a request in the answer is waiting now.
+func partialNote(background int) string {
+	if background == 0 {
+		return ""
+	}
+	tasks := "1 proceso"
+	if background > 1 {
+		tasks = fmt.Sprintf("%d procesos", background)
+	}
+	return " Terminó su turno con " + tasks + " en segundo plano: si te pide algo, está esperando; si no, es un avance y su respuesta final llegará cuando no quede ninguno."
 }
 
 // deliverTo types body into each session of routes ("workspace/slot"), retrying while one is

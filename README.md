@@ -235,6 +235,9 @@ sesiones de apoyo y crear pestañas nuevas solo si el usuario lo pide.
 cual, sin cabecera. Cuando esa sesión termina su turno, el hook `Stop`
 toma su respuesta final y la escribe en la sesión que envió el mensaje, como un mensaje nuevo
 con la cabecera «Respuesta de la sesión…». Quien envía no tiene que esperarla ni sondearla.
+Si el turno termina con procesos en segundo plano, llega una respuesta por mensaje, marcada como
+parcial; los avances siguientes no se entregan, y la final llega cuando no queda ninguno. Mientras
+tanto, `listar_sesiones` muestra la sesión como `en segundo plano`.
 Si estaba trabajando, el mensaje queda en cola. Si estaba esperando una pregunta o suspendida,
 cw reintenta durante una hora. La respuesta no arma otra ruta de vuelta, así que no rebota.
 Si alguien estaba escribiendo en la caja de la sesión de destino, ese texto no se pierde. En

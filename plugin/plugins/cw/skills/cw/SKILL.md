@@ -38,7 +38,7 @@ vuelve a ejecutarlo antes de decidir dónde abrir algo. Sale con código 1 fuera
 ```sh
 "$CW_BIN" tool listar_pestanas                 # pestañas del workspace actual
 "$CW_BIN" tool listar_vistas --pestana 2       # subpestañas (vistas) de una pestaña y sus sesiones
-"$CW_BIN" tool listar_sesiones                 # sesiones y su estado: trabajando, pregunta, lista, suspendida
+"$CW_BIN" tool listar_sesiones                 # sesiones y su estado: trabajando, en segundo plano, pregunta, lista, suspendida
 "$CW_BIN" tool leer_sesion --sesion beta --lineas 80
 "$CW_BIN" tool                                 # todas las herramientas y sus opciones
 ```

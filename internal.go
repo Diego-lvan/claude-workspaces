@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -458,7 +459,7 @@ func cmdHook() error {
 	if err != nil || len(rows) != 1 || len(rows[0]) != 7 || rows[0][3] == "1" {
 		return nil
 	}
-	previous, alias, pid, watch := rows[0][0], rows[0][1], rows[0][2], rows[0][4]
+	previous, alias, pid, watch :=rows[0][0], rows[0][1], rows[0][2], rows[0][4]
 	transfer := transferFromOption(rows[0][6])
 	if transfer != nil && in.SessionID == transfer.SessionID {
 		return nil // the replaced process can still have a hook in flight
@@ -470,16 +471,20 @@ func cmdHook() error {
 	if resetWatch {
 		watch = ""
 	}
+	background := "" // the turn ended, but this many background tasks are still running
+	if in.HookEventName == "Stop" && !turnEnded {
+		background = strconv.Itoa(len(in.BackgroundTasks))
+	}
 	if turnEnded && in.SessionID != "" {
 		cfg, _ := loadConfig()
 		if cfg.claudeAlias(alias).isCodex() && codexBackgroundRunning(t, pane, pid, in.SessionID) {
 			token := newUUID()
 			if startCodexBackgroundWatch(t, pane, pid, in.SessionID, token) {
-				watch, resetWatch, status = token, true, statusBusy
+				watch, resetWatch, status, background = token, true, statusBusy, "1"
 			}
 		}
 	}
-	args := []string{"set", "-p", "-t", pane, "@cw_status", status}
+	args := []string{"set", "-p", "-t", pane, "@cw_status", status, ";", "set", "-p", "-t", pane, "@cw_background", background}
 	if resetWatch {
 		args = append(args, ";", "set", "-p", "-t", pane, "@cw_codex_watch", watch)
 	}
@@ -501,7 +506,7 @@ func cmdHook() error {
 	if idChanged || finishedTransfer {
 		saveNow(ws)
 	}
-	if turnEnded {
+	if in.HookEventName == "Stop" {
 		routeRepliesOnStop(t, pane, in)
 	}
 	afterHookStatus(t, pane, previous, in.HookEventName, status, data)

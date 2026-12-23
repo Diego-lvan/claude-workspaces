@@ -176,6 +176,7 @@ func (t Tmux) slotOptionsArgs(pane string, w windowSpec) []string {
 		"set", "-p", "-t", pane, "@cw_claude_alias", w.slot.ClaudeAlias, ";",
 		"set", "-p", "-t", pane, "@cw_suspended", boolOpt(w.slot.Suspended), ";",
 		"set", "-p", "-t", pane, "@cw_parent", w.slot.Parent, ";",
+		"set", "-p", "-t", pane, "@cw_background", "", ";",
 		"set", "-p", "-t", pane, "@cw_transfer", w.slot.Transfer.paneOption(),
 	}
 	if w.slot.Kind == kindClaude {

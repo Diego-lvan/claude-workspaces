@@ -66,6 +66,10 @@ turno, cw escribe su respuesta final en esta sesión como un mensaje nuevo:
 …
 ```
 
+Si termina su turno con procesos en segundo plano, la cabecera lo dice. Si la respuesta te pide
+algo, contéstale: está esperando. Si no, es un avance: los siguientes no te llegan, y recibirás su
+respuesta final cuando no le quede ninguno. Mientras tanto aparece como `en segundo plano`.
+
 Después de enviar, sigue con otra cosa o termina tu turno. Si delegaste a varias sesiones,
 llegará una respuesta por cada una.
 
