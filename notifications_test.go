@@ -16,7 +16,7 @@ func isolateNotifications(t *testing.T) {
 	t.Setenv("CW_CONFIG_DIR", t.TempDir())
 	t.Setenv("CW_DATA_DIR", t.TempDir())
 	t.Setenv("SHELL", "")
-	sockets, err := os.MkdirTemp("", "cw-notify-")
+	sockets, err := os.MkdirTemp("/tmp", "cwt-") // TMPDIR is too long for a socket path on macOS
 	if err != nil {
 		t.Fatal(err)
 	}
