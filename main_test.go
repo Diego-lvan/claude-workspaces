@@ -19,11 +19,18 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	for name, value := range map[string]string{"CW_DATA_DIR": dir + "/data", "CW_CONFIG_DIR": dir + "/config",
+	// Their tmux sockets too: cw asks every socket it finds whether its server is alive, so the dead
+	// ones that tests leave behind slow down the real cw. Socket paths are short: not in TMPDIR.
+	sockets, err := os.MkdirTemp("/tmp", "cwt-")
+	if err != nil {
+		panic(err)
+	}
+	for name, value := range map[string]string{"TMUX_TMPDIR": sockets, "CW_DATA_DIR": dir + "/data", "CW_CONFIG_DIR": dir + "/config",
 		"CW_WS": "", "CW_SLOT": "", "TMUX": "", "TMUX_PANE": ""} {
 		os.Setenv(name, value)
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
+	os.RemoveAll(sockets)
 	os.Exit(code)
 }
