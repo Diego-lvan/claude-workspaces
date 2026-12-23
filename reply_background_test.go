@@ -45,9 +45,7 @@ func TestReplyWithBackgroundTasks(t *testing.T) {
 	p.want("avances intermedios", 1, "sigo con el paso dos")
 
 	// A new message is owed its own answer, also with the process still running.
-	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil { // what cw send does first
-		t.Fatal(err)
-	}
+	p.message()
 	p.hook(prompt)
 	p.stop("segunda respuesta", shell)
 	p.want("segundo mensaje", 2, "segunda respuesta")
@@ -60,7 +58,7 @@ func TestReplyWithBackgroundTasks(t *testing.T) {
 	}
 	p.stop("otra cosa", "")
 	p.want("sin ruta", 3, "resultado final")
-	for _, o := range []string{replyRouteOption, replyPartialOption} {
+	for _, o := range []string{replyRouteOption, replyPartialOption, replySentOption} {
 		if r := paneRoutes(p.mux, p.session(p.b).pane, o); len(r) != 0 {
 			t.Fatal("rutas sin limpiar", o, r)
 		}

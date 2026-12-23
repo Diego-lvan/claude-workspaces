@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // replyPair is two sessions with fake agents: alfa writes to beta, and beta's hooks run here.
@@ -82,6 +83,16 @@ func (p *replyPair) session(s Slot) *mcpSession {
 func (p *replyPair) send(args ...string) error {
 	p.t.Setenv("CW_SLOT", p.a.ID)
 	return cmdSend(append(args, "--", "sigue"))
+}
+
+// message stands for a cw send that worked, without typing it.
+func (p *replyPair) message() {
+	p.t.Helper()
+	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
+		p.t.Fatal(err)
+	}
+	markSent(p.session(p.b), p.session(p.a))
+	time.Sleep(2 * time.Millisecond)
 }
 
 // hook runs one of beta's hooks.

@@ -96,14 +96,14 @@ func TestSendAndReply(t *testing.T) {
 	}
 	// An interrupted turn (nothing said) keeps the route.
 	saved := func(*pendingReply) error { return nil }
-	if p, _ := takeReply(mux, to.pane, hookInput{}, saved); p != nil || len(replyRoutes(mux, to.pane)) != 1 {
+	if p, _ := takeReply(mux, to.pane, hookInput{}, time.Now(), saved); p != nil || len(replyRoutes(mux, to.pane)) != 1 {
 		t.Fatal("un turno sin respuesta no debe consumir la ruta")
 	}
 	// Neither does an answer that could not be saved.
-	if p, err := takeReply(mux, to.pane, hookInput{LastAssistantMessage: "plan aprobado"}, func(*pendingReply) error { return os.ErrPermission }); p != nil || err == nil || len(replyRoutes(mux, to.pane)) != 1 {
+	if p, err := takeReply(mux, to.pane, hookInput{LastAssistantMessage: "plan aprobado"}, time.Now(), func(*pendingReply) error { return os.ErrPermission }); p != nil || err == nil || len(replyRoutes(mux, to.pane)) != 1 {
 		t.Fatal("se perdió la ruta sin guardar la respuesta")
 	}
-	p, _ := takeReply(mux, to.pane, hookInput{LastAssistantMessage: "plan aprobado"}, saved)
+	p, _ := takeReply(mux, to.pane, hookInput{LastAssistantMessage: "plan aprobado"}, time.Now(), saved)
 	if p == nil || p.FromID != b.ID || p.FromName != "beta" || p.Text != "plan aprobado" {
 		t.Fatalf("%#v", p)
 	}

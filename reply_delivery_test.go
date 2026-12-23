@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,9 +24,7 @@ func replyFiles(t *testing.T) []string {
 func TestReplySurvivesKilledHook(t *testing.T) {
 	p := newReplyPair(t)
 	p.typed = 0
-	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
-		t.Fatal(err)
-	}
+	p.message()
 	p.hook(`{"hook_event_name":"UserPromptSubmit","session_id":"id"}`)
 	updateNotificationIndicators = func() error { runtime.Goexit(); return nil } // killed here
 	done := make(chan struct{})
@@ -41,9 +41,7 @@ func TestReplySurvivesKilledHook(t *testing.T) {
 // time, until it reaches the sender.
 func TestReplyKeptUntilTyped(t *testing.T) {
 	p := newReplyPair(t)
-	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
-		t.Fatal(err)
-	}
+	p.message()
 	age := func(d time.Duration) {
 		t.Helper()
 		for _, f := range replyFiles(t) {
@@ -141,9 +139,7 @@ func TestFailedSendKeepsEarlierRoute(t *testing.T) {
 	if r := replyRoutes(p.mux, pane); len(r) != 0 {
 		t.Fatal("quedó la ruta de un mensaje no enviado", r)
 	}
-	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
-		t.Fatal(err)
-	}
+	p.message()
 	p.stop("parcial", `{"type":"shell","status":"running"}`)
 	p.want("respuesta parcial", 1, "parcial")
 	p.hook(ask)
@@ -154,4 +150,109 @@ func TestFailedSendKeepsEarlierRoute(t *testing.T) {
 	p.want("el envío fallido no pide otra respuesta", 1, "parcial")
 	p.stop("final", "")
 	p.want("respuesta al primer mensaje", 2, "final")
+}
+
+// TestMessageArrivesAsTurnEnds: the turn that is ending did not see the message, so its sender keeps
+// waiting for the next one.
+func TestMessageArrivesAsTurnEnds(t *testing.T) {
+	p := newReplyPair(t)
+	p.typed = 0
+	pane := p.session(p.b).pane
+	waiting := func(step string, n int) {
+		t.Helper()
+		if r := replyRoutes(p.mux, pane); len(r) != n {
+			t.Fatal(step, r)
+		}
+	}
+	// cw send is still typing it.
+	p.message()
+	if _, err := addReplyRoute(p.session(p.b), p.session(p.a)); err != nil {
+		t.Fatal(err)
+	}
+	p.stop("respuesta 1", "")
+	p.want("mensaje a medio escribir", 1, "respuesta 1")
+	waiting("se perdió la ruta del mensaje a medio escribir", 1)
+	markSent(p.session(p.b), p.session(p.a))
+	time.Sleep(2 * time.Millisecond)
+	p.stop("respuesta 2", "")
+	p.want("turno que lo atiende", 2, "respuesta 2")
+	waiting("la ruta debe borrarse", 0)
+
+	// It is in, but queued: the transcript says so.
+	transcript := filepath.Join(t.TempDir(), "t.jsonl")
+	queue := func(op, text string) {
+		t.Helper()
+		f, err := os.OpenFile(transcript, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		fmt.Fprintf(f, `{"type":"queue-operation","operation":%q,"content":%q,"timestamp":%q}`+"\n", op, text, time.Now().UTC().Format(time.RFC3339Nano))
+	}
+	stop := func(text, tasks string) {
+		t.Helper()
+		p.hook(`{"hook_event_name":"Stop","session_id":"id","transcript_path":"` + transcript + `","last_assistant_message":"` + text + `","background_tasks":[` + tasks + `]}`)
+	}
+	p.message()
+	queue("enqueue", "sigue")
+	p.message()
+	stop("respuesta 3", "")
+	p.want("mensaje en cola", 3, "respuesta 3")
+	waiting("se perdió la ruta del mensaje en cola", 1)
+	queue("dequeue", "")
+	stop("respuesta 4", "")
+	p.want("turno que atiende la cola", 4, "respuesta 4")
+	waiting("la ruta debe borrarse", 0)
+
+	// The same with a process running: the partial answer of the first does not count for the second.
+	const shell = `{"type":"shell","status":"running"}`
+	p.message()
+	queue("enqueue", "otra")
+	p.message()
+	stop("respuesta 5", shell)
+	queue("dequeue", "")
+	stop("respuesta 6", shell)
+	p.want("cola con procesos", 6, "respuesta 6")
+	stop("avance", shell)
+	p.want("avance", 6, "respuesta 6")
+}
+
+func TestQueuedSince(t *testing.T) {
+	base := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	const stop = "stop"
+	for name, c := range map[string]struct {
+		lines []string // operation:text, one per minute
+		want  int      // the minute of the first message still queued, or -1
+	}{
+		"vacía":                     {nil, -1},
+		"atendido":                  {[]string{"enqueue:a", "dequeue:"}, -1},
+		"en cola":                   {[]string{"enqueue:a"}, 0},
+		"recogido a media tarea":    {[]string{"enqueue:a", "enqueue:b", "remove:b"}, 0},
+		"aviso de un proceso":       {[]string{"enqueue:<task-notification>x", "enqueue:a"}, 1},
+		"solo avisos":               {[]string{"enqueue:<task-notification>x"}, -1},
+		"cola vaciada":              {[]string{"enqueue:a", "enqueue:b", "popAll:"}, -1},
+		"de una sesión ya cerrada":  {[]string{"enqueue:a", stop, stop, stop, stop, "enqueue:b"}, 5},
+		"llegado después del turno": {[]string{"", "", "", "", "", "", "", "", "", "", "", "enqueue:a"}, -1},
+	} {
+		var b strings.Builder
+		for i, l := range c.lines {
+			at := base.Add(time.Duration(i) * time.Minute).Format(time.RFC3339Nano)
+			if op, text, ok := strings.Cut(l, ":"); ok {
+				fmt.Fprintf(&b, `{"type":"queue-operation","operation":%q,"content":%q,"timestamp":%q}`+"\n", op, text, at)
+			} else if l == stop {
+				fmt.Fprintf(&b, `{"type":"system","subtype":"stop_hook_summary","timestamp":%q}`+"\n", at)
+			}
+		}
+		path := filepath.Join(t.TempDir(), "t.jsonl")
+		if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want := time.Time{}
+		if c.want >= 0 {
+			want = base.Add(time.Duration(c.want) * time.Minute)
+		}
+		if got := queuedSince(path, base.Add(10*time.Minute)); !got.Equal(want) {
+			t.Errorf("%s: %v, quería %v", name, got, want)
+		}
+	}
 }

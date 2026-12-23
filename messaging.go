@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -37,8 +38,14 @@ import (
 // as partial, and keeps the route: it may be asking for something, and that work may never end (a
 // dev server). The turns that follow only report progress, so they wait for the one that ends with
 // nothing running. @cw_reply_partial holds the senders that already got their partial answer.
+//
+// A message can arrive while a turn is ending: that turn never saw it, and the next one answers it.
+// @cw_reply_sent holds when each sender's last message was in ("workspace/slot@milliseconds"), so a
+// turn only clears the routes of messages it can have seen. In doubt the route stays: an answer too
+// many is better than one lost.
 
 const (
+	replySentOption    = "@cw_reply_sent"
 	replyRouteOption   = "@cw_reply_to"
 	replyPartialOption = "@cw_reply_partial"
 )
@@ -280,6 +287,7 @@ func cmdSend(args []string) error {
 		return err
 	}
 	if reply {
+		markSent(to, from)
 		fmt.Printf("Enviado a %s (id %s). Su respuesta llegará a esta sesión como un mensaje nuevo cuando termine; no hace falta esperarla ni leerla.\n", to.Name, to.ID)
 	} else {
 		fmt.Printf("Enviado a %s (id %s).\n", to.Name, to.ID)
@@ -332,8 +340,10 @@ func addReplyRoute(to, from *mcpSession) (undo func(), err error) {
 	key := routeKey(from)
 	waiting := slices.Contains(routes, key)
 	answered := slices.Contains(paneRoutes(t, to.pane, replyPartialOption), key)
+	before := sentTimes(t, to.pane)[key]
 	undo = func() {
 		defer lockRoutes(t, to.pane)()
+		setSentTime(t, to.pane, key, before)
 		if !waiting {
 			_ = setReplyRoutes(t, to.pane, without(replyRoutes(t, to.pane), key))
 		} else if answered {
@@ -341,6 +351,8 @@ func addReplyRoute(to, from *mcpSession) (undo func(), err error) {
 		}
 	}
 	// A new message is owed its own answer, even if the previous one got a partial one.
+	// Until markSent, any turn that ends may have missed it. A cw send that dies expires on its own.
+	setSentTime(t, to.pane, key, time.Now().Add(sendingTime).UnixMilli())
 	if answered {
 		if err := setPaneRoutes(t, to.pane, replyPartialOption, without(paneRoutes(t, to.pane, replyPartialOption), key)); err != nil {
 			return undo, err
@@ -350,6 +362,101 @@ func addReplyRoute(to, from *mcpSession) (undo func(), err error) {
 		return undo, nil
 	}
 	return undo, setReplyRoutes(t, to.pane, append(routes, key))
+}
+
+const sendingTime = 2 * time.Minute // longer than any send takes
+
+// markSent notes that the message of from is in: submitted, or queued behind the current turn.
+func markSent(to, from *mcpSession) {
+	t := Tmux{WS: to.Workspace}
+	defer lockRoutes(t, to.pane)()
+	setSentTime(t, to.pane, routeKey(from), time.Now().UnixMilli())
+}
+
+func sentTimes(t Tmux, pane string) map[string]int64 {
+	times := map[string]int64{}
+	for _, r := range paneRoutes(t, pane, replySentOption) {
+		if key, at, ok := strings.Cut(r, "@"); ok {
+			times[key], _ = strconv.ParseInt(at, 10, 64)
+		}
+	}
+	return times
+}
+
+func setSentTime(t Tmux, pane, key string, at int64) {
+	times := sentTimes(t, pane)
+	if times[key] = at; at == 0 {
+		delete(times, key)
+	}
+	saveSentTimes(t, pane, times)
+}
+
+func saveSentTimes(t Tmux, pane string, times map[string]int64) {
+	var list []string
+	for key, at := range times {
+		list = append(list, key+"@"+strconv.FormatInt(at, 10))
+	}
+	sort.Strings(list)
+	_ = setPaneRoutes(t, pane, replySentOption, list)
+}
+
+// queuedSince reads in a Claude transcript the messages still queued when a turn ended, and returns
+// when the first of them arrived; zero when there was none. Task notifications are not messages. An
+// entry that outlives several turns belongs to a session that was closed with its queue.
+func queuedSince(path string, ended time.Time) time.Time {
+	if path == "" {
+		return time.Time{}
+	}
+	f, err := os.Open(expandHome(path))
+	if err != nil {
+		return time.Time{}
+	}
+	defer f.Close()
+	type message struct {
+		at    time.Time
+		text  string
+		turns int
+	}
+	var queue []message
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		stop := bytes.Contains(sc.Bytes(), []byte(`"stop_hook_summary"`))
+		if !stop && !bytes.Contains(sc.Bytes(), []byte(`"queue-operation"`)) {
+			continue
+		}
+		var e struct {
+			Type      string    `json:"type"`
+			Subtype   string    `json:"subtype"`
+			Operation string    `json:"operation"`
+			Content   string    `json:"content"`
+			Timestamp time.Time `json:"timestamp"`
+		}
+		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Timestamp.After(ended) {
+			continue
+		}
+		switch {
+		case e.Type == "system" && e.Subtype == "stop_hook_summary":
+			for i := range queue {
+				queue[i].turns++
+			}
+			queue = slices.DeleteFunc(queue, func(m message) bool { return m.turns > 3 })
+		case e.Type != "queue-operation":
+		case e.Operation == "enqueue":
+			queue = append(queue, message{at: e.Timestamp, text: e.Content})
+		case e.Operation == "popAll":
+			queue = nil
+		case len(queue) > 0: // dequeue takes the first one; remove names it
+			i := max(0, slices.IndexFunc(queue, func(m message) bool { return e.Content != "" && m.text == e.Content }))
+			queue = slices.Delete(queue, i, i+1)
+		}
+	}
+	for _, m := range queue {
+		if !strings.HasPrefix(m.text, "<task-notification>") {
+			return m.at
+		}
+	}
+	return time.Time{}
 }
 
 // lockRoutes serializes the changes to a pane's routes: several senders and the delivery of an
@@ -379,6 +486,7 @@ type stopJob struct {
 	WS   string    `json:"ws"`
 	Slot string    `json:"slot"`
 	Pane string    `json:"pane"` // only for a session without a slot id
+	At   time.Time `json:"at"`
 	Hook hookInput `json:"hook"`
 }
 
@@ -492,7 +600,7 @@ func routeStop(file string, job stopJob) error {
 	}
 	var replies []string
 	if pane != "" {
-		if _, err := takeReply(t, pane, job.Hook, func(p *pendingReply) error {
+		if _, err := takeReply(t, pane, job.Hook, job.At, func(p *pendingReply) error {
 			for _, r := range p.Routes {
 				one := *p
 				one.Routes = []string{r}
@@ -518,7 +626,7 @@ func routeStop(file string, job stopJob) error {
 // or the turn ended without saying anything (an interrupted turn keeps the route for the next).
 // With background work running the route stays, and only senders without a partial answer get one.
 // save stores the answer before the route goes; when it fails, the route stays.
-func takeReply(t Tmux, pane string, in hookInput, save func(*pendingReply) error) (*pendingReply, error) {
+func takeReply(t Tmux, pane string, in hookInput, ended time.Time, save func(*pendingReply) error) (*pendingReply, error) {
 	defer lockRoutes(t, pane)()
 	routes := replyRoutes(t, pane)
 	background := len(in.BackgroundTasks)
@@ -547,11 +655,29 @@ func takeReply(t Tmux, pane string, in hookInput, save func(*pendingReply) error
 	if err := save(p); err != nil {
 		return nil, err
 	}
+	// Messages this turn did not see keep their route, and are owed an answer of their own.
+	seen := ended.UnixMilli()
+	if queued := queuedSince(in.TranscriptPath, ended); !queued.IsZero() {
+		seen = min(seen, queued.UnixMilli()-1)
+	}
+	times := sentTimes(t, pane)
+	var unseen []string
+	for _, r := range routes {
+		if times[r] > seen {
+			unseen = append(unseen, r)
+		}
+	}
 	if background > 0 {
-		_ = setPaneRoutes(t, pane, replyPartialOption, append(partial, routes...))
+		_ = setPaneRoutes(t, pane, replyPartialOption, append(partial, without(routes, unseen...)...))
 	} else {
-		_ = setReplyRoutes(t, pane, nil)
+		_ = setReplyRoutes(t, pane, unseen)
 		_ = setPaneRoutes(t, pane, replyPartialOption, nil)
+		for key := range times {
+			if !slices.Contains(unseen, key) {
+				delete(times, key)
+			}
+		}
+		saveSentTimes(t, pane, times)
 	}
 	return p, nil
 }

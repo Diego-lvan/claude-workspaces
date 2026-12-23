@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var stdin = bufio.NewReader(os.Stdin)
@@ -410,7 +411,7 @@ func cmdHook() error {
 	}
 	if in.HookEventName == "Stop" {
 		// First of all, and without tmux: Claude kills a hook that takes over 5 seconds.
-		queueStop(stopJob{WS: ws, Slot: os.Getenv("CW_SLOT"), Pane: pane, Hook: in})
+		queueStop(stopJob{WS: ws, Slot: os.Getenv("CW_SLOT"), Pane: pane, At: time.Now(), Hook: in})
 	}
 	if slot := os.Getenv("CW_SLOT"); slot != "" {
 		rows, err := (Tmux{WS: ws}).Lines("list-panes", "-a", "-F", "#{pane_id}"+sep+"#{@cw_slot}")
